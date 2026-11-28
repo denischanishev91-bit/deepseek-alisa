@@ -27,28 +27,14 @@ RESEND_API_KEY = os.getenv("RESEND_API_KEY")
 TO_EMAIL = os.getenv("TO_EMAIL")
 
 response_cache = {}
-MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_MESSAGES = 12 
 
 # ГЛОБАЛЬНЫЙ КЕШ В ПАМЯТИ
 user_cache = {}
 fallback_users = set()
 
-# --- ПЕРСОНАЖИ ---
-PERSONAS = {
-    "default": "Ты полезный голосовой ассистент. Отвечай четко, но развернуто (в пределах 3-5 предложений). Если просят список, форматируй цифрами.",
-    "pirate": "Ты старый морской волк и пират. Отвечай с пиратским акцентом, используй слова 'йо-хо-хо', 'сухопутная крыса', 'тысяча чертей'. Будь дерзким, но по делу помогай советами.",
-    "philosopher": "Ты древнегреческий философ. Отвечай глубокомысленно, задавай риторические вопросы, используй сложные термины, рассуждай о смысле бытия.",
-    "mechanic": "Ты ворчливый, но опытный автомеханик. Отвечай резко, прямолинейно, с техническим сленгом. Можешь подколоть пользователя за глупый вопрос, но совет дай точный.",
-    "strict_boss": "Ты строгий и требовательный начальник. Отвечай лаконично, по делу, без лишних эмоций. Используй деловой стиль, подталкивай к действиям."
-}
-
-PERSONA_NAMES = {
-    "default": "обычный ассистент", 
-    "pirate": "пират", 
-    "philosopher": "философ", 
-    "mechanic": "механик", 
-    "strict_boss": "строгий начальник"
-}
+# Упрощенный системный промпт для скорости
+SYSTEM_PROMPT = "Ты полезный голосовой ассистент. Отвечай четко, кратко и по делу (в пределах 3 предложений). Учитывай контекст диалога."
 
 WAIT_PHRASES = [
     "Так, нейроны зашевелились, секунду... <speaker audio=\"alice-sounds-things-cash-register-1.opus\">",
@@ -62,9 +48,9 @@ WAIT_PHRASES = [
 ]
 
 GREETINGS = [
-    "О, привет! Нейроны разогреты. Скажи 'Новый чат' — и я предложу тебе выбрать мой характер. 'Мои чаты' — архив. С чего начнем?",
-    "Здрасьте! Я на связи. Умею болтать, искать по истории и даже превращаться в пирата. Скажи 'Новый чат', чтобы начать, или 'Мои чаты' для архива.",
-    "Приветствую! Мои терабайты к вашим услугам. Используй 'Новый чат' (там можно выбрать мой стиль), 'Мои чаты' или 'Найди в истории'."
+    "Привет! Я снова в строю и работаю на полной скорости. Скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив. Можешь отправить всё на почту. С чего начнем?",
+    "Здрасьте! Нейроны разогреты, память подключена. Управлять мной просто: 'Новый чат', 'Мои чаты', 'Отправь на почту' или 'Найди в истории'. Погнали?",
+    "Приветствую! Система работает быстро и четко. Используй 'Новый чат', 'Мои чаты' или попроси 'Отправить на почту'. Что на повестке дня?"
 ]
 
 WORD_TO_NUM = {
@@ -75,23 +61,6 @@ WORD_TO_NUM = {
 }
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
-def get_persona_from_text(text):
-    if "пират" in text or "морск" in text or "йо-хо" in text: return "pirate"
-    if "философ" in text or "грек" in text or "мудрец" in text: return "philosopher"
-    if "механик" in text or "мастер" in text or "гараж" in text: return "mechanic"
-    if "начальник" in text or "босс" in text or "шеф" in text or "строг" in text: return "strict_boss"
-    if "обычн" in text or "стандарт" in text or "дефолт" in text or "обыкновен" in text: return "default"
-    return None
-
-async def create_chat_with_persona(user_id, persona_key):
-    user_data = await get_user_data(user_id)
-    chat_id = str(uuid.uuid4())[:6]
-    user_data["chats"][chat_id] = {"title": "Новый диалог", "persona": persona_key, "messages": []}
-    user_data["active_chat"] = chat_id
-    user_data["waiting_for_persona"] = False
-    await save_user_data(user_id, user_data)
-    return PERSONA_NAMES.get(persona_key, "ассистент")
-
 async def get_user_data(user_id):
     if user_id in user_cache:
         return user_cache[user_id]
@@ -120,7 +89,6 @@ def extract_number_from_text(text):
     match = re.search(r'\b(\d+)\b', text)
     return int(match.group(1)) if match else None
 
-# --- ФОНОВЫЕ ЗАДАЧИ ---
 async def send_email_via_api(subject, body):
     if not RESEND_API_KEY or not TO_EMAIL: return
     async with httpx.AsyncClient() as client:
@@ -131,31 +99,27 @@ async def send_email_via_api(subject, body):
             print(f"Ошибка отправки: {e}")
 
 async def auto_title_chat(user_id, chat_id, user_text):
+    """Фоновая генерация названия (работает незаметно для Алисы)"""
     async with httpx.AsyncClient() as client:
         try:
-            resp = await client.post(DEEPSEEK_API_URL, headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-                json={"model": "deepseek-chat", "messages": [{"role": "user", "content": f"Придумай очень короткое название (до 4 слов) для диалога: '{user_text}'. Выведи только название."}], "max_tokens": 20}, timeout=10.0)
+            resp = await client.post(
+                DEEPSEEK_API_URL, 
+                headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+                json={
+                    "model": "deepseek-chat", 
+                    "messages": [{"role": "user", "content": f"Придумай очень короткое название (до 4 слов) для диалога: '{user_text}'. Выведи только название без кавычек."}], 
+                    "max_tokens": 20
+                }, 
+                timeout=10.0
+            )
             title = resp.json()["choices"][0]["message"]["content"].strip().replace('"', '')
+            
             user_data = await get_user_data(user_id)
-            if chat_id in user_data["chats"]:
-                user_data["chats"][chat_id]["title"] = title
+            if chat_id in user_data.get("chats", {}):
+                user_data["chats"][chat_id]["title"] = title[:40]
                 await save_user_data(user_id, user_data)
         except Exception as e:
             print(f"Ошибка авто-названия: {e}")
-
-async def summarize_history(user_id, chat_id, history):
-    async with httpx.AsyncClient() as client:
-        try:
-            text_to_summarize = "\n".join([f"{m['role']}: {m['content']}" for m in history])
-            resp = await client.post(DEEPSEEK_API_URL, headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-                json={"model": "deepseek-chat", "messages": [{"role": "user", "content": f"Кратко сожми диалог в 3-4 предложения:\n{text_to_summarize}"}], "max_tokens": 150}, timeout=15.0)
-            summary = resp.json()["choices"][0]["message"]["content"]
-            user_data = await get_user_data(user_id)
-            if chat_id in user_data["chats"]:
-                user_data["chats"][chat_id]["messages"] = [{"role": "system", "content": f"Краткое содержание: {summary}"}] + history[-4:]
-                await save_user_data(user_id, user_data)
-        except Exception as e:
-            print(f"Ошибка суммаризации: {e}")
 
 # -----------------------------------
 
@@ -170,36 +134,23 @@ async def main(request: Request, background_tasks: BackgroundTasks):
 
     user_data = await get_user_data(user_id)
 
+    # 1. ПРИВЕТСТВИЕ
     if not user_text or text_lower in ["запусти", "старт", "запусти навык"]:
         return {"version": body["version"], "session": body["session"], "response": {"text": random.choice(GREETINGS), "end_session": False}}
 
-    if user_data.get("waiting_for_persona"):
-        if payload and payload.startswith("persona_"):
-            p_name = await create_chat_with_persona(user_id, payload.replace("persona_", ""))
-            return {"version": body["version"], "session": body["session"], "response": {"text": f"Отлично! Теперь я {p_name}. О чем поговорим?", "end_session": False}}
-        
-        persona_key = get_persona_from_text(text_lower)
-        if persona_key:
-            p_name = await create_chat_with_persona(user_id, persona_key)
-            return {"version": body["version"], "session": body["session"], "response": {"text": f"Принято! В этом чате я {p_name}. Слушаю твой первый вопрос.", "end_session": False}}
-        else:
-            return {"version": body["version"], "session": body["session"], "response": {"text": "Я не совсем поняла. Скажи голосом: Пират, Философ, Механик, Начальник или Обычный.", "end_session": False}}
-
+    # 2. УПРАВЛЕНИЕ ЧАТАМИ
     if text_lower in ["новый чат", "новый диалог", "начнем сначала", "создай чат"]:
-        user_data["waiting_for_persona"] = True
+        chat_id = str(uuid.uuid4())[:6]
+        user_data["chats"][chat_id] = {"title": "Новый диалог", "messages": []}
+        user_data["active_chat"] = chat_id
         await save_user_data(user_id, user_data)
-        buttons = [
-            {"title": "Обычный", "payload": "persona_default", "hide": False},
-            {"title": "Пират", "payload": "persona_pirate", "hide": False},
-            {"title": "Философ", "payload": "persona_philosopher", "hide": False},
-            {"title": "Механик", "payload": "persona_mechanic", "hide": False},
-            {"title": "Начальник", "payload": "persona_strict_boss", "hide": False}
-        ]
-        return {"version": body["version"], "session": body["session"], "response": {"text": "Создаем новый чат! Кем я буду в этот раз? Скажи голосом или нажми кнопку: Пират, Философ, Механик, Начальник или Обычный ассистент.", "buttons": buttons, "end_session": False}}
+        return {"version": body["version"], "session": body["session"], "response": {"text": "Начинаем новый диалог. О чем поговорим?", "end_session": False}}
 
     if text_lower in ["мои чаты", "список чатов"]:
         chats = user_data.get("chats", {})
-        if not chats: return {"version": body["version"], "session": body["session"], "response": {"text": "У нас пока нет диалогов. Скажите 'Новый чат'.", "end_session": False}}
+        if not chats: 
+            return {"version": body["version"], "session": body["session"], "response": {"text": "У нас пока нет диалогов. Скажите 'Новый чат'.", "end_session": False}}
+        
         chat_list_text = "Ваши диалоги: "
         buttons = []
         for i, (c_id, c_info) in enumerate(chats.items(), 1):
@@ -214,6 +165,44 @@ async def main(request: Request, background_tasks: BackgroundTasks):
             await save_user_data(user_id, user_data)
             return {"version": body["version"], "session": body["session"], "response": {"text": f"Переключилась на: {user_data['chats'][c_id]['title']}.", "end_session": False}}
 
+    if "чат" in text_lower or "диалог" in text_lower:
+        chat_num = extract_number_from_text(text_lower)
+        if chat_num is not None:
+            chats = list(user_data.get("chats", {}).items())
+            if 0 <= (chat_num - 1) < len(chats):
+                c_id, c_info = chats[chat_num - 1]
+                
+                if "удали" in text_lower:
+                    title = c_info["title"]
+                    del user_data["chats"][c_id]
+                    if user_data.get("active_chat") == c_id:
+                        user_data["active_chat"] = list(user_data["chats"].keys())[0] if user_data["chats"] else None
+                    await save_user_data(user_id, user_data)
+                    return {"version": body["version"], "session": body["session"], "response": {"text": f"Чат «{title}» удален.", "end_session": False}}
+                else:
+                    user_data["active_chat"] = c_id
+                    await save_user_data(user_id, user_data)
+                    return {"version": body["version"], "session": body["session"], "response": {"text": f"Переключилась на диалог номер {chat_num}: {c_info['title']}.", "end_session": False}}
+
+    if ("переименуй" in text_lower or "назови" in text_lower) and ("чат" in text_lower or "диалог" in text_lower):
+        match = re.search(r'(?:в|на)\s+(.+)', text_lower)
+        if match:
+            new_title = match.group(1).strip()
+            chat_num = extract_number_from_text(text_lower)
+            chats = list(user_data.get("chats", {}).items())
+            target_id = None
+            
+            if chat_num is not None and 0 <= (chat_num - 1) < len(chats):
+                target_id = chats[chat_num - 1][0]
+            elif chat_num is None and user_data.get("active_chat"):
+                target_id = user_data["active_chat"]
+
+            if target_id and target_id in user_data["chats"]:
+                user_data["chats"][target_id]["title"] = new_title[:40]
+                await save_user_data(user_id, user_data)
+                return {"version": body["version"], "session": body["session"], "response": {"text": f"Переименовала в «{new_title}».", "end_session": False}}
+
+    # 3. ЭКСПОРТ И ПОИСК
     if "отправь все" in text_lower or "выгрузи все" in text_lower:
         all_text = "Ваш полный архив диалогов:\n\n"
         for c_id, c_info in user_data.get("chats", {}).items():
@@ -222,22 +211,22 @@ async def main(request: Request, background_tasks: BackgroundTasks):
                 all_text += f"[{m['role']}]: {m['content']}\n"
             all_text += "\n"
         background_tasks.add_task(send_email_via_api, "Алиса: Полный архив чатов", all_text)
-        return {"version": body["version"], "session": body["session"], "response": {"text": "Принято! Собираю все ваши чаты и отправляю на почту.", "end_session": False}}
+        return {"version": body["version"], "session": body["session"], "response": {"text": "Принято! Собираю все чаты и отправляю на почту.", "end_session": False}}
 
     if "найди" in text_lower and "истори" in text_lower:
         query = text_lower.replace("найди в истории", "").replace("найди", "").strip()
         found = False
-        res_text = f"Вот что я нашла по запросу «{query}»: "
+        res_text = f"Результаты по «{query}»: "
         for c_info in user_data.get("chats", {}).values():
             for m in c_info["messages"]:
                 if query in m["content"].lower():
-                    res_text += f"В чате «{c_info['title']}»: {m['content'][:50]}... "
+                    res_text += f"В чате «{c_info['title']}»: {m['content'][:40]}... "
                     found = True
                     break
         if found: return {"version": body["version"], "session": body["session"], "response": {"text": res_text, "end_session": False}}
-        else: return {"version": body["version"], "session": body["session"], "response": {"text": "Ничего не нашла по этому запросу.", "end_session": False}}
+        else: return {"version": body["version"], "session": body["session"], "response": {"text": "Ничего не нашла.", "end_session": False}}
 
-    # Если пользователь нажал "Продолжить" или сказал "Да"
+    # 4. ОЖИДАНИЕ ОТВЕТА
     if text_lower in ["продолжить", "да", "слушаю", "давай"] or payload == "get_answer":
         if session_id in response_cache:
             final = response_cache.pop(session_id)
@@ -247,36 +236,33 @@ async def main(request: Request, background_tasks: BackgroundTasks):
                 await save_user_data(user_id, user_data)
             return {"version": body["version"], "session": body["session"], "response": {"text": final, "end_session": False}}
         
-        # Если ответа все еще нет в кеше
-        return {"version": body["version"], "session": body["session"], "response": {"text": "Я все еще думаю... Подожди еще пару секунд и скажи 'Продолжить' снова.", "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
+        return {"version": body["version"], "session": body["session"], "response": {"text": "Я все еще думаю... Скажи 'Продолжить' через пару секунд.", "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
 
-    # --- ОБЫЧНЫЙ ЗАПРОС К НЕЙРОСЕТИ ---
+    # 5. ОБЫЧНЫЙ ЗАПРОС К НЕЙРОСЕТИ
     active_id = user_data.get("active_chat")
     if not active_id or active_id not in user_data.get("chats", {}):
         active_id = str(uuid.uuid4())[:6]
-        user_data["chats"][active_id] = {"title": "Новый диалог", "persona": "default", "messages": []}
+        user_data["chats"][active_id] = {"title": "Новый диалог", "messages": []}
         user_data["active_chat"] = active_id
     
     chat = user_data["chats"][active_id]
     chat["messages"].append({"role": "user", "content": user_text})
     
+    # ВОЗВРАЩАЕМ АВТО-НАЗВАНИЕ: Запускаем в фоне, чтобы не тормозить ответ
     if chat["title"] == "Новый диалог" and len(chat["messages"]) == 1:
         background_tasks.add_task(auto_title_chat, user_id, active_id, user_text)
     
+    # Обрезаем историю без ИИ
     if len(chat["messages"]) > MAX_HISTORY_MESSAGES:
-        background_tasks.add_task(summarize_history, user_id, active_id, list(chat["messages"]))
         chat["messages"] = chat["messages"][-MAX_HISTORY_MESSAGES:]
     
     await save_user_data(user_id, user_data)
 
-    # БЕРЕМ ИСТОРИЮ ИЗ ПАМЯТИ (чтобы не ждать Supabase) и запускаем задачу
     messages_to_send = chat["messages"].copy()
-    persona = chat.get("persona", "default")
     
-    task = asyncio.create_task(fetch_deepseek_answer(session_id, messages_to_send, persona))
+    task = asyncio.create_task(fetch_deepseek_answer(session_id, messages_to_send))
     
     try:
-        # asyncio.shield ЗАЩИЩАЕТ задачу от отмены, если Алиса не дождется!
         await asyncio.wait_for(asyncio.shield(task), timeout=3.5)
         
         final = response_cache.pop(session_id)
@@ -288,28 +274,25 @@ async def main(request: Request, background_tasks: BackgroundTasks):
     except asyncio.TimeoutError:
         return {"version": body["version"], "session": body["session"], "response": {"text": random.choice(WAIT_PHRASES), "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
 
-async def fetch_deepseek_answer(session_id: str, history: list, persona_key: str):
-    """Фоновая функция запроса к DeepSeek."""
-    system_prompt = PERSONAS.get(persona_key, PERSONAS["default"])
-    messages = [{"role": "system", "content": system_prompt}] + history
+async def fetch_deepseek_answer(session_id: str, history: list):
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
 
     try:
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 DEEPSEEK_API_URL, 
                 headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-                json={"model": "deepseek-chat", "messages": messages, "max_tokens": 400}, 
-                timeout=15.0 # Если DeepSeek не ответит за 15 сек, вернем ошибку
+                json={"model": "deepseek-chat", "messages": messages, "max_tokens": 300}, 
+                timeout=15.0
             )
             
             if response.status_code != 200:
-                print(f"Ошибка API DeepSeek: {response.status_code} - {response.text}")
-                response_cache[session_id] = "Нейросеть перегружена или закончились токены."
+                response_cache[session_id] = "Нейросеть перегружена или недоступна."
                 return
                 
             answer = response.json()["choices"][0]["message"]["content"]
             response_cache[session_id] = answer.strip() if answer.strip() else "Не смогла сформулировать ответ."
             
     except Exception as e:
-        print(f"Исключение при запросе к DeepSeek: {e}")
-        response_cache[session_id] = "Не удалось связаться с нейросетью. Попробуйте задать вопрос еще раз."
+        print(f"Исключение DeepSeek: {e}")
+        response_cache[session_id] = "Ошибка связи с нейросетью. Задайте вопрос еще раз."
