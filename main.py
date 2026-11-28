@@ -46,8 +46,8 @@ WAIT_PHRASES = [
 ]
 
 GREETINGS = [
-    "Привет! Я снова в строю и работаю на полной скорости. Скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив. Можешь сказать 'Отправь на почту', и я вышлю текущий диалог. С чего начнем?",
-    "Здрасьте! Нейроны разогреты, память подключена. Управлять мной просто: 'Новый чат', 'Мои чаты', 'Отправь на почту' или 'Найди в истории'. Погнали?",
+    "Привет! Я снова в строю и работаю на полной скорости. Скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив. Можешь отправить всё на почту или клонировать текущий диалог. С чего начнем?",
+    "Здрасьте! Нейроны разогреты, память подключена. Управлять мной просто: 'Новый чат', 'Мои чаты', 'Отправь на почту' или 'Клонируй чат'. Погнали?",
     "Приветствую! Система работает быстро и четко. Используй 'Новый чат', 'Мои чаты' или попроси 'Отправить на почту' текущий диалог. Что на повестке дня?"
 ]
 
@@ -135,7 +135,30 @@ async def main(request: Request, background_tasks: BackgroundTasks):
     if not user_text or text_lower in ["запусти", "старт", "запусти навык"]:
         return {"version": body["version"], "session": body["session"], "response": {"text": random.choice(GREETINGS), "end_session": False}}
 
-    # 2. УПРАВЛЕНИЕ ЧАТАМИ
+    # 2. КЛОНИРОВАНИЕ (СОХРАНЕНИЕ) ТЕКУЩЕГО ЧАТА
+    if ("клонируй" in text_lower or "сохрани" in text_lower) and ("чат" in text_lower or "диалог" in text_lower):
+        active_id = user_data.get("active_chat")
+        if active_id and active_id in user_data.get("chats", {}):
+            old_chat = user_data["chats"][active_id]
+            
+            # Создаем новый чат и копируем туда историю
+            new_chat_id = str(uuid.uuid4())[:6]
+            new_title = f"Копия: {old_chat['title'][:30]}"
+            
+            user_data["chats"][new_chat_id] = {
+                "title": new_title,
+                "messages": list(old_chat["messages"])
+            }
+            
+            # Делаем новый чат активным
+            user_data["active_chat"] = new_chat_id
+            await save_user_data(user_id, user_data)
+            
+            return {"version": body["version"], "session": body["session"], "response": {"text": f"Готово! Я сохранила этот диалог как отдельный чат «{new_title}» и переключилась на него. Теперь можем продолжать обсуждение здесь.", "end_session": False}}
+        else:
+            return {"version": body["version"], "session": body["session"], "response": {"text": "Нам пока нечего клонировать, этот чат пуст.", "end_session": False}}
+
+    # 3. УПРАВЛЕНИЕ ЧАТАМИ
     if text_lower in ["новый чат", "новый диалог", "начнем сначала", "создай чат"]:
         chat_id = str(uuid.uuid4())[:6]
         user_data["chats"][chat_id] = {"title": "Новый диалог", "messages": []}
@@ -199,8 +222,7 @@ async def main(request: Request, background_tasks: BackgroundTasks):
                 await save_user_data(user_id, user_data)
                 return {"version": body["version"], "session": body["session"], "response": {"text": f"Переименовала в «{new_title}».", "end_session": False}}
 
-    # 3. ЭКСПОРТ (ТЕКУЩИЙ ЧАТ И ВСЕ ЧАТЫ)
-    # Отправка ТЕКУЩЕГО чата
+    # 4. ЭКСПОРТ
     if ("отправь" in text_lower or "скинь" in text_lower) and ("почт" in text_lower or "мейл" in text_lower) and "все" not in text_lower:
         active_id = user_data.get("active_chat")
         if active_id and active_id in user_data.get("chats", {}):
@@ -215,7 +237,6 @@ async def main(request: Request, background_tasks: BackgroundTasks):
         else:
             return {"version": body["version"], "session": body["session"], "response": {"text": "Нам пока нечего отправлять, этот чат пуст.", "end_session": False}}
 
-    # Отправка ВСЕХ чатов
     if "отправь все" in text_lower or "выгрузи все" in text_lower:
         all_text = "Ваш полный архив диалогов:\n\n"
         for c_id, c_info in user_data.get("chats", {}).items():
@@ -239,7 +260,7 @@ async def main(request: Request, background_tasks: BackgroundTasks):
         if found: return {"version": body["version"], "session": body["session"], "response": {"text": res_text, "end_session": False}}
         else: return {"version": body["version"], "session": body["session"], "response": {"text": "Ничего не нашла.", "end_session": False}}
 
-    # 4. ОЖИДАНИЕ ОТВЕТА
+    # 5. ОЖИДАНИЕ ОТВЕТА
     if text_lower in ["продолжить", "да", "слушаю", "давай"] or payload == "get_answer":
         if session_id in response_cache:
             final = response_cache.pop(session_id)
@@ -251,7 +272,7 @@ async def main(request: Request, background_tasks: BackgroundTasks):
         
         return {"version": body["version"], "session": body["session"], "response": {"text": "Я все еще думаю... Скажи 'Продолжить' через пару секунд.", "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
 
-    # 5. ОБЫЧНЫЙ ЗАПРОС К НЕЙРОСЕТИ
+    # 6. ОБЫЧНЫЙ ЗАПРОС К НЕЙРОСЕТИ
     active_id = user_data.get("active_chat")
     if not active_id or active_id not in user_data.get("chats", {}):
         active_id = str(uuid.uuid4())[:6]
