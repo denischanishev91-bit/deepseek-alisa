@@ -4,10 +4,17 @@ import random
 import asyncio
 import httpx
 import re
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 from fastapi import FastAPI, Request
 from supabase import create_client
 
 app = FastAPI()
+
+@app.get("/")
+async def health_check():
+    return {"status": "ok", "message": "DeepSeek Alisa Skill is running!"}
 
 # --- НАСТРОЙКИ API ---
 DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
@@ -18,11 +25,17 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
+# --- НАСТРОЙКИ ПОЧТЫ ---
+SMTP_SERVER = "smtp.yandex.ru"
+SMTP_PORT = 465
+SMTP_USER = os.getenv("SMTP_USER")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
+TO_EMAIL = os.getenv("TO_EMAIL")
+
 # Глобальные переменные
 response_cache = {}
 MAX_HISTORY_MESSAGES = 20
 
-# Фразы для разбавления ожидания
 WAIT_PHRASES = [
     "Так, нейроны зашевелились, секунду...",
     "Уже гуглю в своих тайных знаниях...",
@@ -34,16 +47,14 @@ WAIT_PHRASES = [
     "Так, сейчас найду нужную информацию в своих терабайтах..."
 ]
 
-# Приветствия при запуске навыка
 GREETINGS = [
     "О, привет! Нейроны разогреты, память подключена. Управлять мной просто: скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив, а 'Удали чат и номер' — для генеральной уборки. С чего начнем?",
-    "Здрасьте! Я на связи. Умею болтать, запоминать и даже забывать. Скажи 'Новый чат', если хочешь начать с чистого листа. 'Мои чаты' — если хочешь вспомнить наши тайны. А если я надоела — скажи 'Удали чат' и его номер. В общем, я в твоем распоряжении!",
-    "Приветствую! Мои терабайты к вашим услугам. Чтобы я не запуталась в наших разговорах, используй команды: 'Новый чат' для чистого листа, 'Мои чаты' для архива, и 'Удали чат' — если что-то пошло не так. Ну что, пошалим с нейросетями?",
-    "Салют! Рада тебя слышать. Краткий инструктаж: 'Новый чат' — начать все сначала, 'Мои чаты' — вызвать список старых, 'Удали чат' и номер — стереть лишнее. Погнали общаться?",
-    "Йо! Система на связи. Запоминаю всё, что скажешь. Хочешь новую тему — скажи 'Новый чат'. Хочешь вернуться к прошлой — 'Мои чаты'. А если захочешь кого-то удалить... ну, чат я имею в виду... просто скажи 'Удали чат'. С чего начинаем?"
+    "Здрасьте! Я на связи. Умею болтать, запоминать и даже отправлять всё на почту. Скажи 'Новый чат', если хочешь начать с чистого листа. 'Мои чаты' — если хочешь вспомнить наши тайны. С чего начнем?",
+    "Приветствую! Мои терабайты к вашим услугам. Чтобы я не запуталась в наших разговорах, используй команды: 'Новый чат', 'Мои чаты' или 'Удали чат'. А если захочешь сохранить наш список дел — просто скажи 'Отправь на почту'. Погнали?",
+    "Салют! Рада тебя слышать. Краткий инструктаж: 'Новый чат' — начать все сначала, 'Мои чаты' — вызвать список старых. А если наговоришь что-то важное — скажи 'Отправь на почту', я перешлю. Погнали общаться?",
+    "Йо! Система на связи. Запоминаю всё, что скажешь. Хочешь новую тему — скажи 'Новый чат'. Хочешь вернуть прошлую — 'Мои чаты'. С чего начинаем?"
 ]
 
-# Словарь для распознавания чисел прописью
 WORD_TO_NUM = {
     "один": 1, "первый": 1, "одному": 1, "первого": 1,
     "два": 2, "второй": 2, "двум": 2, "второго": 2,
@@ -57,7 +68,7 @@ WORD_TO_NUM = {
     "десять": 10, "десятый": 10, "десяти": 10, "десятого": 10
 }
 
-# --- ФУНКЦИИ РАБОТЫ С SUPABASE ---
+# --- ФУНКЦИИ SUPABASE ---
 def load_data():
     try:
         response = supabase.table("alice_users").select("user_id", "data").execute()
@@ -118,6 +129,20 @@ def extract_number_from_text(text):
     if match:
         return int(match.group(1))
     return None
+
+# --- ФУНКЦИЯ ОТПРАВКИ ПОЧТЫ ---
+def send_email_sync(subject, body):
+    """Синхронная функция для отправки письма (запускается в отдельном потоке)."""
+    msg = MIMEMultipart()
+    msg['From'] = SMTP_USER
+    msg['To'] = TO_EMAIL
+    msg['Subject'] = subject
+    msg.attach(MIMEText(body, 'plain', 'utf-8'))
+
+    with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
+        server.login(SMTP_USER, SMTP_PASSWORD)
+        server.send_message(msg)
+
 # -----------------------------------
 
 @app.post("/")
@@ -130,79 +155,77 @@ async def main(request: Request):
     payload = body.get("request", {}).get("payload")
     text_lower = user_text.lower()
 
-    # --- ПРИВЕТСТВИЕ ПРИ ЗАПУСКЕ ---
+    # --- ПРИВЕТСТВИЕ ---
     if not user_text or text_lower in ["запусти", "старт", "запусти навык"]:
         greeting = random.choice(GREETINGS)
         return {
-            "version": body["version"],
-            "session": body["session"],
+            "version": body["version"], "session": body["session"],
             "response": {"text": greeting, "end_session": False}
         }
 
-    # --- БЛОК УПРАВЛЕНИЯ ЧАТАМИ ---
-    
-    # 1. Создание нового чата
+    # --- ОТПРАВКА НА ПОЧТУ ---
+    if ("отправь" in text_lower or "скинь" in text_lower) and ("почт" in text_lower or "мейл" in text_lower):
+        data = load_data()
+        user_data = get_user_data(data, user_id)
+        active_chat_id = user_data.get("active_chat")
+        
+        if active_chat_id and active_chat_id in user_data["chats"]:
+            chat = user_data["chats"][active_chat_id]
+            
+            # Формируем текст письма
+            email_text = f"Выгрузка из диалога: {chat['title']}\n\n"
+            for msg in chat["messages"]:
+                role = "Вы" if msg["role"] == "user" else "ИИ"
+                email_text += f"[{role}]: {msg['content']}\n\n"
+            
+            try:
+                # Отправляем в отдельном потоке, чтобы не вешать сервер
+                await asyncio.to_thread(send_email_sync, f"Алиса: {chat['title']}", email_text)
+                return {
+                    "version": body["version"], "session": body["session"],
+                    "response": {"text": "Готово! Я отправила весь текст этого диалога вам на почту.", "end_session": False}
+                }
+            except Exception as e:
+                print(f"Ошибка отправки почты: {e}")
+                return {
+                    "version": body["version"], "session": body["session"],
+                    "response": {"text": "Не удалось отправить письмо. Проверьте настройки почты на сервере.", "end_session": False}
+                }
+        else:
+            return {
+                "version": body["version"], "session": body["session"],
+                "response": {"text": "Мы еще ничего не обсуждали в этом чате, отправлять нечего.", "end_session": False}
+            }
+
+    # --- УПРАВЛЕНИЕ ЧАТАМИ ---
     if text_lower in ["новый чат", "новый диалог", "начнем сначала", "очисти память"]:
         create_new_chat(user_id)
-        return {
-            "version": body["version"],
-            "session": body["session"],
-            "response": {"text": "Начинаем новый диалог. О чем поговорим?", "end_session": False}
-        }
+        return {"version": body["version"], "session": body["session"], "response": {"text": "Начинаем новый диалог. О чем поговорим?", "end_session": False}}
 
-    # 2. Список чатов
     if text_lower in ["мои чаты", "список чатов", "какие есть чаты"]:
         data = load_data()
         user_data = get_user_data(data, user_id)
         chats = user_data["chats"]
-        
         if not chats:
-            return {
-                "version": body["version"],
-                "session": body["session"],
-                "response": {"text": "У нас пока нет сохраненных диалогов. Скажите 'Новый чат', чтобы начать.", "end_session": False}
-            }
+            return {"version": body["version"], "session": body["session"], "response": {"text": "У нас пока нет сохраненных диалогов.", "end_session": False}}
             
         chat_list_text = "Ваши сохраненные диалоги: "
         buttons = []
         for i, (chat_id, chat_info) in enumerate(chats.items(), 1):
-            title = chat_info["title"]
-            chat_list_text += f"{i}. {title}. "
+            chat_list_text += f"{i}. {chat_info['title']}. "
             buttons.append({"title": f"Чат {i}", "payload": f"switch_chat_{chat_id}", "hide": False})
-            
-        chat_list_text += " Скажите номер чата, чтобы переключиться."
-        return {
-            "version": body["version"],
-            "session": body["session"],
-            "response": {
-                "text": chat_list_text,
-                "buttons": buttons,
-                "end_session": False
-            }
-        }
+        return {"version": body["version"], "session": body["session"], "response": {"text": chat_list_text, "buttons": buttons, "end_session": False}}
 
-    # 3. Переименование чата ("Переименуй второй чат в ремонт")
     if ("переименуй" in text_lower or "назови" in text_lower) and ("чат" in text_lower or "диалог" in text_lower):
         chat_num = extract_number_from_text(text_lower)
-        
-        # Пытаемся выделить новое название (ищем предлог "в" или "на" и берем текст после него)
         new_title = ""
-        # Заменяем слова на цифры для удобного поиска номера
-        temp_text = text_lower
-        for word, num in WORD_TO_NUM.items():
-            temp_text = re.sub(r'\b' + word + r'\b', str(num), temp_text)
-            
-        # Ищем паттерн: [текст] в/на [новое название]
-        title_match = re.search(r'(?:в|на)\s+(.*)', temp_text)
-        if title_match:
-            new_title = title_match.group(1).strip()
+        match = re.search(r'(?:в|на)\s+(.+)', text_lower)
+        if match: new_title = match.group(1).strip()
         
         if new_title:
             data = load_data()
             user_data = get_user_data(data, user_id)
             chats = list(user_data["chats"].items())
-            
-            # Если номер не назван, переименовываем текущий активный чат
             target_chat_id = None
             if chat_num is not None and 0 <= (chat_num - 1) < len(chats):
                 target_chat_id = chats[chat_num - 1][0]
@@ -210,177 +233,85 @@ async def main(request: Request):
                 target_chat_id = user_data["active_chat"]
 
             if target_chat_id:
-                user_data["chats"][target_chat_id]["title"] = new_title[:40] # ограничим длину
+                user_data["chats"][target_chat_id]["title"] = new_title[:40]
                 save_data(data)
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": f"Отлично, теперь этот чат называется «{new_title}».", "end_session": False}
-                }
-            else:
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": "Не нашла такой чат. Скажите 'Мои чаты', чтобы проверить список.", "end_session": False}
-                }
+                return {"version": body["version"], "session": body["session"], "response": {"text": f"Отлично, теперь этот чат называется «{new_title}».", "end_session": False}}
 
-    # 4. Удаление чата
     if "удали" in text_lower and ("чат" in text_lower or "диалог" in text_lower):
         chat_num = extract_number_from_text(text_lower)
-        
         if chat_num is not None:
-            chat_index = chat_num - 1
             data = load_data()
             user_data = get_user_data(data, user_id)
             chats = list(user_data["chats"].items())
-            
-            if 0 <= chat_index < len(chats):
-                chat_id, chat_info = chats[chat_index]
+            if 0 <= (chat_num - 1) < len(chats):
+                chat_id, chat_info = chats[chat_num - 1]
                 title = chat_info["title"]
-                
                 del user_data["chats"][chat_id]
-                
                 if user_data.get("active_chat") == chat_id:
-                    if user_data["chats"]:
-                        user_data["active_chat"] = list(user_data["chats"].keys())[0]
-                    else:
-                        user_data["active_chat"] = None
-                        
+                    user_data["active_chat"] = list(user_data["chats"].keys())[0] if user_data["chats"] else None
                 save_data(data)
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": f"Чат «{title}» успешно удален.", "end_session": False}
-                }
-            else:
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": f"Чата с номером {chat_num} нет в списке.", "end_session": False}
-                }
+                return {"version": body["version"], "session": body["session"], "response": {"text": f"Чат «{title}» успешно удален.", "end_session": False}}
 
-    # 5. Переключение по кнопке (Payload)
     if payload and payload.startswith("switch_chat_"):
         chat_id = payload.replace("switch_chat_", "")
         data = load_data()
         user_data = get_user_data(data, user_id)
-        
         if chat_id in user_data["chats"]:
             user_data["active_chat"] = chat_id
             save_data(data)
-            title = user_data["chats"][chat_id]["title"]
-            return {
-                "version": body["version"],
-                "session": body["session"],
-                "response": {"text": f"Переключилась на диалог: {title}. Продолжаем?", "end_session": False}
-            }
+            return {"version": body["version"], "session": body["session"], "response": {"text": f"Переключилась на диалог: {user_data['chats'][chat_id]['title']}.", "end_session": False}}
 
-    # 6. Переключение голосом ("Включи второй чат")
     if "чат" in text_lower or "диалог" in text_lower:
         chat_num = extract_number_from_text(text_lower)
-        
         if chat_num is not None:
-            chat_index = chat_num - 1
             data = load_data()
             user_data = get_user_data(data, user_id)
             chats = list(user_data["chats"].items())
-            
-            if 0 <= chat_index < len(chats):
-                chat_id, chat_info = chats[chat_index]
+            if 0 <= (chat_num - 1) < len(chats):
+                chat_id, chat_info = chats[chat_num - 1]
                 user_data["active_chat"] = chat_id
                 save_data(data)
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": f"Переключилась на диалог номер {chat_num}: {chat_info['title']}. Продолжаем?", "end_session": False}
-                }
-            else:
-                return {
-                    "version": body["version"],
-                    "session": body["session"],
-                    "response": {"text": f"Диалога с номером {chat_num} не существует. Скажите 'Мои чаты', чтобы узнать список.", "end_session": False}
-                }
+                return {"version": body["version"], "session": body["session"], "response": {"text": f"Переключилась на диалог номер {chat_num}: {chat_info['title']}.", "end_session": False}}
 
     # --- ОБЫЧНЫЙ ДИАЛОГ ---
-
-    # Ожидание ответа от нейросети (кнопка "Продолжить")
     if text_lower in ["продолжить", "да", "слушаю", "давай"] or payload == "get_answer":
         if session_id in response_cache:
             final_answer = response_cache.pop(session_id)
             add_message_to_active_chat(user_id, "assistant", final_answer)
-            return {
-                "version": body["version"],
-                "session": body["session"],
-                "response": {"text": final_answer, "end_session": False}
-            }
+            return {"version": body["version"], "session": body["session"], "response": {"text": final_answer, "end_session": False}}
         else:
-            return {
-                "version": body["version"],
-                "session": body["session"],
-                "response": {
-                    "text": "Я все еще думаю, дай мне еще пару секунд.",
-                    "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}],
-                    "end_session": False
-                }
-            }
+            return {"version": body["version"], "session": body["session"], "response": {"text": "Я все еще думаю...", "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
 
-    # Новый запрос в текущий активный чат
     add_message_to_active_chat(user_id, "user", user_text)
-    
     task = asyncio.create_task(fetch_deepseek_answer(session_id, user_id))
 
     try:
         await asyncio.wait_for(task, timeout=3.5)
         final_answer = response_cache.pop(session_id)
         add_message_to_active_chat(user_id, "assistant", final_answer)
-        return {
-            "version": body["version"],
-            "session": body["session"],
-            "response": {"text": final_answer, "end_session": False}
-        }
+        return {"version": body["version"], "session": body["session"], "response": {"text": final_answer, "end_session": False}}
     except asyncio.TimeoutError:
-        random_phrase = random.choice(WAIT_PHRASES)
-        return {
-            "version": body["version"],
-            "session": body["session"],
-            "response": {
-                "text": random_phrase,
-                "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}],
-                "end_session": False
-            }
-        }
+        return {"version": body["version"], "session": body["session"], "response": {"text": random.choice(WAIT_PHRASES), "buttons": [{"title": "Продолжить", "payload": "get_answer", "hide": False}], "end_session": False}}
 
 async def fetch_deepseek_answer(session_id: str, user_id: str):
     data = load_data()
     user_data = get_user_data(data, user_id)
-    
     active_chat_id = user_data.get("active_chat")
-    if not active_chat_id or active_chat_id not in user_data["chats"]:
-        history = []
-    else:
-        history = user_data["chats"][active_chat_id]["messages"]
-
+    history = user_data["chats"][active_chat_id]["messages"] if active_chat_id in user_data["chats"] else []
+    
+    # Системный промпт настроен так, чтобы ИИ понимал, что если его просят составить список, он должен выдать его красиво.
     messages = [
-        {"role": "system", "content": "Ты полезный голосовой ассистент. Отвечай четко, но развернуто (в пределах 3-5 предложений). Учитывай контекст текущего диалога."}
+        {"role": "system", "content": "Ты полезный голосовой ассистент. Отвечай четко и развернуто (в пределах 3-5 предложений). Если пользователь просит составить список или чек-лист, форматируй его с цифрами или маркерами. Учитывай контекст диалога."}
     ] + history
 
     async with httpx.AsyncClient() as client:
         try:
             response = await client.post(
-                DEEPSEEK_API_URL,
-                headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-                json={
-                    "model": "deepseek-chat",
-                    "messages": messages,
-                    "max_tokens": 400
-                },
-                timeout=30.0
+                DEEPSEEK_API_URL, headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+                json={"model": "deepseek-chat", "messages": messages, "max_tokens": 400}, timeout=30.0
             )
-            data = response.json()
-            answer = data["choices"][0]["message"]["content"]
-            if not answer.strip():
-                answer = "Нейросеть задумалась и не смогла сформулировать ответ. Попробуйте переформулировать вопрос."
-            response_cache[session_id] = answer
+            answer = response.json()["choices"][0]["message"]["content"]
+            response_cache[session_id] = answer if answer.strip() else "Не смогла сформулировать ответ."
         except Exception as e:
             print(f"Ошибка DeepSeek: {e}")
-            response_cache[session_id] = "Извините, произошла ошибка при обращении к нейросети."
+            response_cache[session_id] = "Извините, произошла ебучая ошибка."
