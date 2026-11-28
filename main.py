@@ -4,7 +4,6 @@ import random
 import asyncio
 import httpx
 import re
-import json
 from fastapi import FastAPI, Request, BackgroundTasks
 from supabase import create_client
 
@@ -29,6 +28,10 @@ TO_EMAIL = os.getenv("TO_EMAIL")
 
 response_cache = {}
 MAX_HISTORY_MESSAGES = 20
+
+# ГЛОБАЛЬНЫЙ КЕШ В ПАМЯТИ (чтобы не дергать базу каждый раз)
+user_cache = {}
+fallback_users = set() # Пользователи, у которых база не ответила вовремя
 
 WAIT_PHRASES = [
     "Так, нейроны зашевелились, секунду...",
@@ -56,28 +59,51 @@ WORD_TO_NUM = {
     "десять": 10, "десятый": 10
 }
 
-# --- АСИНХРОННЫЕ ФУНКЦИИ РАБОТЫ С SUPABASE (ТОЛЬКО ДЛЯ ОДНОГО ЮЗЕРА) ---
+# --- УМНЫЕ ФУНКЦИИ РАБОТЫ С SUPABASE ---
 async def get_user_data(user_id):
-    """Загружает данные только одного пользователя, не блокируя сервер."""
+    # 1. Если данные уже в памяти, отдаем их МГНОВЕННО (без запросов в БД)
+    if user_id in user_cache:
+        return user_cache[user_id]
+        
     try:
-        # asyncio.to_thread позволяет выполнять синхронный код Supabase в фоне
-        response = await asyncio.to_thread(
-            supabase.table("alice_users").select("data").eq("user_id", user_id).execute
+        # 2. Если в памяти нет, идем в Supabase с жестким лимитом в 1.5 секунды
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                supabase.table("alice_users").select("data").eq("user_id", user_id).execute
+            ),
+            timeout=1.5 
         )
         if response.data:
-            return response.data[0]["data"]
+            data = response.data[0]["data"]
+            user_cache[user_id] = data  # Сохраняем в память, чтобы больше не тормозить
+            return data
+        else:
+            data = {"active_chat": None, "chats": {}}
+            user_cache[user_id] = data
+            return data
+    except asyncio.TimeoutError:
+        print(f"⚠️ Таймаут Supabase для пользователя {user_id}")
+        fallback_users.add(user_id) # Запоминаем, что база тормознула
     except Exception as e:
-        print(f"Ошибка загрузки из Supabase: {e}")
+        print(f"⚠️ Ошибка загрузки из Supabase: {e}")
+        fallback_users.add(user_id)
+        
+    # 3. Если база не ответила, возвращаем пустую структуру (как вы и просили)
     return {"active_chat": None, "chats": {}}
 
 async def save_user_data(user_id, user_data):
-    """Сохраняет данные только одного пользователя."""
+    # Если база тупила при загрузке, мы НЕ перезаписываем её пустыми данными (чтобы не потерять историю)
+    if user_id in fallback_users:
+        return 
+        
+    user_cache[user_id] = user_data # Обновляем память
     try:
+        # Сохраняем в фоне, чтобы не задерживать ответ Алисе
         await asyncio.to_thread(
             supabase.table("alice_users").upsert({"user_id": user_id, "data": user_data}).execute
         )
     except Exception as e:
-        print(f"Ошибка сохранения в Supabase: {e}")
+        print(f"⚠️ Ошибка сохранения в Supabase: {e}")
 
 async def add_message_to_active_chat(user_id, role, content):
     user_data = await get_user_data(user_id)
@@ -148,7 +174,7 @@ async def main(request: Request, background_tasks: BackgroundTasks):
         user_data = await get_user_data(user_id)
         active_chat_id = user_data.get("active_chat")
         
-        if active_chat_id and active_chat_id in user_data["chats"]:
+        if active_chat_id and active_chat_id in user_data.get("chats", {}):
             chat = user_data["chats"][active_chat_id]
             email_text = f"Выгрузка из диалога: {chat['title']}\n\n"
             for msg in chat["messages"]:
