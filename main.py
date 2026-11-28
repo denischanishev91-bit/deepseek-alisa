@@ -29,11 +29,9 @@ TO_EMAIL = os.getenv("TO_EMAIL")
 response_cache = {}
 MAX_HISTORY_MESSAGES = 12 
 
-# ГЛОБАЛЬНЫЙ КЕШ В ПАМЯТИ
 user_cache = {}
 fallback_users = set()
 
-# Упрощенный системный промпт для скорости
 SYSTEM_PROMPT = "Ты полезный голосовой ассистент. Отвечай четко, кратко и по делу (в пределах 3 предложений). Учитывай контекст диалога."
 
 WAIT_PHRASES = [
@@ -48,9 +46,9 @@ WAIT_PHRASES = [
 ]
 
 GREETINGS = [
-    "Привет! Я снова в строю и работаю на полной скорости. Скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив. Можешь отправить всё на почту. С чего начнем?",
+    "Привет! Я снова в строю и работаю на полной скорости. Скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив. Можешь сказать 'Отправь на почту', и я вышлю текущий диалог. С чего начнем?",
     "Здрасьте! Нейроны разогреты, память подключена. Управлять мной просто: 'Новый чат', 'Мои чаты', 'Отправь на почту' или 'Найди в истории'. Погнали?",
-    "Приветствую! Система работает быстро и четко. Используй 'Новый чат', 'Мои чаты' или попроси 'Отправить на почту'. Что на повестке дня?"
+    "Приветствую! Система работает быстро и четко. Используй 'Новый чат', 'Мои чаты' или попроси 'Отправить на почту' текущий диалог. Что на повестке дня?"
 ]
 
 WORD_TO_NUM = {
@@ -99,7 +97,6 @@ async def send_email_via_api(subject, body):
             print(f"Ошибка отправки: {e}")
 
 async def auto_title_chat(user_id, chat_id, user_text):
-    """Фоновая генерация названия (работает незаметно для Алисы)"""
     async with httpx.AsyncClient() as client:
         try:
             resp = await client.post(
@@ -202,7 +199,23 @@ async def main(request: Request, background_tasks: BackgroundTasks):
                 await save_user_data(user_id, user_data)
                 return {"version": body["version"], "session": body["session"], "response": {"text": f"Переименовала в «{new_title}».", "end_session": False}}
 
-    # 3. ЭКСПОРТ И ПОИСК
+    # 3. ЭКСПОРТ (ТЕКУЩИЙ ЧАТ И ВСЕ ЧАТЫ)
+    # Отправка ТЕКУЩЕГО чата
+    if ("отправь" in text_lower or "скинь" in text_lower) and ("почт" in text_lower or "мейл" in text_lower) and "все" not in text_lower:
+        active_id = user_data.get("active_chat")
+        if active_id and active_id in user_data.get("chats", {}):
+            chat = user_data["chats"][active_id]
+            email_text = f"Выгрузка из диалога: {chat['title']}\n\n"
+            for m in chat["messages"]:
+                role = "Вы" if m["role"] == "user" else "ИИ"
+                email_text += f"[{role}]: {m['content']}\n\n"
+            
+            background_tasks.add_task(send_email_via_api, f"Алиса: {chat['title']}", email_text)
+            return {"version": body["version"], "session": body["session"], "response": {"text": "Принято! Отправляю текущий диалог на вашу почту.", "end_session": False}}
+        else:
+            return {"version": body["version"], "session": body["session"], "response": {"text": "Нам пока нечего отправлять, этот чат пуст.", "end_session": False}}
+
+    # Отправка ВСЕХ чатов
     if "отправь все" in text_lower or "выгрузи все" in text_lower:
         all_text = "Ваш полный архив диалогов:\n\n"
         for c_id, c_info in user_data.get("chats", {}).items():
@@ -248,11 +261,9 @@ async def main(request: Request, background_tasks: BackgroundTasks):
     chat = user_data["chats"][active_id]
     chat["messages"].append({"role": "user", "content": user_text})
     
-    # ВОЗВРАЩАЕМ АВТО-НАЗВАНИЕ: Запускаем в фоне, чтобы не тормозить ответ
     if chat["title"] == "Новый диалог" and len(chat["messages"]) == 1:
         background_tasks.add_task(auto_title_chat, user_id, active_id, user_text)
     
-    # Обрезаем историю без ИИ
     if len(chat["messages"]) > MAX_HISTORY_MESSAGES:
         chat["messages"] = chat["messages"][-MAX_HISTORY_MESSAGES:]
     
