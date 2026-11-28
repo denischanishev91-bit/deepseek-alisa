@@ -59,7 +59,6 @@ WORD_TO_NUM = {
 
 # --- ФУНКЦИИ РАБОТЫ С SUPABASE ---
 def load_data():
-    """Загружает всех пользователей из Supabase."""
     try:
         response = supabase.table("alice_users").select("user_id", "data").execute()
         return {row["user_id"]: row["data"] for row in response.data}
@@ -68,7 +67,6 @@ def load_data():
         return {}
 
 def save_data(data):
-    """Сохраняет (upsert) всех пользователей в Supabase."""
     try:
         records = [{"user_id": uid, "data": udata} for uid, udata in data.items()]
         if records:
@@ -77,13 +75,11 @@ def save_data(data):
         print(f"Ошибка сохранения в Supabase: {e}")
 
 def get_user_data(data, user_id):
-    """Возвращает данные пользователя, создавая базовую структуру при необходимости."""
     if user_id not in data:
         data[user_id] = {"active_chat": None, "chats": {}}
     return data[user_id]
 
 def create_new_chat(user_id):
-    """Создает новый чат и делает его активным."""
     data = load_data()
     user_data = get_user_data(data, user_id)
     chat_id = str(uuid.uuid4())[:6]
@@ -93,7 +89,6 @@ def create_new_chat(user_id):
     return chat_id
 
 def add_message_to_active_chat(user_id, role, content):
-    """Добавляет сообщение в активный чат пользователя."""
     data = load_data()
     user_data = get_user_data(data, user_id)
     active_chat = user_data.get("active_chat")
@@ -116,7 +111,6 @@ def add_message_to_active_chat(user_id, role, content):
     save_data(data)
 
 def extract_number_from_text(text):
-    """Пытается найти число в тексте (цифрой или прописью)."""
     text = text.lower()
     for word, num in WORD_TO_NUM.items():
         text = re.sub(r'\b' + word + r'\b', str(num), text)
@@ -176,7 +170,7 @@ async def main(request: Request):
             chat_list_text += f"{i}. {title}. "
             buttons.append({"title": f"Чат {i}", "payload": f"switch_chat_{chat_id}", "hide": False})
             
-        chat_list_text += " Скажите номер чата, чтобы переключиться, или 'Удали чат и номер', чтобы удалить."
+        chat_list_text += " Скажите номер чата, чтобы переключиться."
         return {
             "version": body["version"],
             "session": body["session"],
@@ -187,7 +181,50 @@ async def main(request: Request):
             }
         }
 
-    # 3. Удаление чата
+    # 3. Переименование чата ("Переименуй второй чат в ремонт")
+    if ("переименуй" in text_lower or "назови" in text_lower) and ("чат" in text_lower or "диалог" in text_lower):
+        chat_num = extract_number_from_text(text_lower)
+        
+        # Пытаемся выделить новое название (ищем предлог "в" или "на" и берем текст после него)
+        new_title = ""
+        # Заменяем слова на цифры для удобного поиска номера
+        temp_text = text_lower
+        for word, num in WORD_TO_NUM.items():
+            temp_text = re.sub(r'\b' + word + r'\b', str(num), temp_text)
+            
+        # Ищем паттерн: [текст] в/на [новое название]
+        title_match = re.search(r'(?:в|на)\s+(.*)', temp_text)
+        if title_match:
+            new_title = title_match.group(1).strip()
+        
+        if new_title:
+            data = load_data()
+            user_data = get_user_data(data, user_id)
+            chats = list(user_data["chats"].items())
+            
+            # Если номер не назван, переименовываем текущий активный чат
+            target_chat_id = None
+            if chat_num is not None and 0 <= (chat_num - 1) < len(chats):
+                target_chat_id = chats[chat_num - 1][0]
+            elif chat_num is None and user_data.get("active_chat"):
+                target_chat_id = user_data["active_chat"]
+
+            if target_chat_id:
+                user_data["chats"][target_chat_id]["title"] = new_title[:40] # ограничим длину
+                save_data(data)
+                return {
+                    "version": body["version"],
+                    "session": body["session"],
+                    "response": {"text": f"Отлично, теперь этот чат называется «{new_title}».", "end_session": False}
+                }
+            else:
+                return {
+                    "version": body["version"],
+                    "session": body["session"],
+                    "response": {"text": "Не нашла такой чат. Скажите 'Мои чаты', чтобы проверить список.", "end_session": False}
+                }
+
+    # 4. Удаление чата
     if "удали" in text_lower and ("чат" in text_lower or "диалог" in text_lower):
         chat_num = extract_number_from_text(text_lower)
         
@@ -222,7 +259,7 @@ async def main(request: Request):
                     "response": {"text": f"Чата с номером {chat_num} нет в списке.", "end_session": False}
                 }
 
-    # 4. Переключение по кнопке (Payload)
+    # 5. Переключение по кнопке (Payload)
     if payload and payload.startswith("switch_chat_"):
         chat_id = payload.replace("switch_chat_", "")
         data = load_data()
@@ -238,7 +275,7 @@ async def main(request: Request):
                 "response": {"text": f"Переключилась на диалог: {title}. Продолжаем?", "end_session": False}
             }
 
-    # 5. Переключение голосом ("Включи второй чат")
+    # 6. Переключение голосом ("Включи второй чат")
     if "чат" in text_lower or "диалог" in text_lower:
         chat_num = extract_number_from_text(text_lower)
         
@@ -314,7 +351,6 @@ async def main(request: Request):
         }
 
 async def fetch_deepseek_answer(session_id: str, user_id: str):
-    """Запрос к DeepSeek с контекстом только активного чата."""
     data = load_data()
     user_data = get_user_data(data, user_id)
     
