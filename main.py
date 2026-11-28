@@ -1,21 +1,28 @@
 import os
-import json
 import uuid
 import random
 import asyncio
 import httpx
 import re
 from fastapi import FastAPI, Request
+from supabase import create_client
 
 app = FastAPI()
 
+# --- НАСТРОЙКИ API ---
 DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 
-HISTORY_FILE = "history.json"
-response_cache = {}
-MAX_HISTORY_MESSAGES = 20  # Сообщений в контексте для DeepSeek
+# --- НАСТРОЙКИ SUPABASE ---
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
+# Глобальные переменные
+response_cache = {}
+MAX_HISTORY_MESSAGES = 20
+
+# Фразы для разбавления ожидания
 WAIT_PHRASES = [
     "Так, нейроны зашевелились, секунду...",
     "Уже гуглю в своих тайных знаниях...",
@@ -27,7 +34,16 @@ WAIT_PHRASES = [
     "Так, сейчас найду нужную информацию в своих терабайтах..."
 ]
 
-# Словарь для распознавания числительных прописью
+# Приветствия при запуске навыка
+GREETINGS = [
+    "О, привет! Нейроны разогреты, память подключена. Управлять мной просто: скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив, а 'Удали чат и номер' — для генеральной уборки. С чего начнем?",
+    "Здрасьте! Я на связи. Умею болтать, запоминать и даже забывать. Скажи 'Новый чат', если хочешь начать с чистого листа. 'Мои чаты' — если хочешь вспомнить наши тайны. А если я надоела — скажи 'Удали чат' и его номер. В общем, я в твоем распоряжении!",
+    "Приветствую! Мои терабайты к вашим услугам. Чтобы я не запуталась в наших разговорах, используй команды: 'Новый чат' для чистого листа, 'Мои чаты' для архива, и 'Удали чат' — если что-то пошло не так. Ну что, пошалим с нейросетями?",
+    "Салют! Рада тебя слышать. Краткий инструктаж: 'Новый чат' — начать все сначала, 'Мои чаты' — вызвать список старых, 'Удали чат' и номер — стереть лишнее. Погнали общаться?",
+    "Йо! Система на связи. Запоминаю всё, что скажешь. Хочешь новую тему — скажи 'Новый чат'. Хочешь вернуться к прошлой — 'Мои чаты'. А если захочешь кого-то удалить... ну, чат я имею в виду... просто скажи 'Удали чат'. С чего начинаем?"
+]
+
+# Словарь для распознавания чисел прописью
 WORD_TO_NUM = {
     "один": 1, "первый": 1, "одному": 1, "первого": 1,
     "два": 2, "второй": 2, "двум": 2, "второго": 2,
@@ -41,22 +57,24 @@ WORD_TO_NUM = {
     "десять": 10, "десятый": 10, "десяти": 10, "десятого": 10
 }
 
-# --- ФУНКЦИИ РАБОТЫ С ПАМЯТЬЮ ---
+# --- ФУНКЦИИ РАБОТЫ С SUPABASE ---
 def load_data():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
+    """Загружает всех пользователей из Supabase."""
+    try:
+        response = supabase.table("alice_users").select("user_id", "data").execute()
+        return {row["user_id"]: row["data"] for row in response.data}
+    except Exception as e:
+        print(f"Ошибка загрузки из Supabase: {e}")
+        return {}
 
 def save_data(data):
+    """Сохраняет (upsert) всех пользователей в Supabase."""
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        records = [{"user_id": uid, "data": udata} for uid, udata in data.items()]
+        if records:
+            supabase.table("alice_users").upsert(records).execute()
     except Exception as e:
-        print(f"Ошибка записи: {e}")
+        print(f"Ошибка сохранения в Supabase: {e}")
 
 def get_user_data(data, user_id):
     """Возвращает данные пользователя, создавая базовую структуру при необходимости."""
@@ -68,12 +86,8 @@ def create_new_chat(user_id):
     """Создает новый чат и делает его активным."""
     data = load_data()
     user_data = get_user_data(data, user_id)
-    
-    chat_id = str(uuid.uuid4())[:6]  # Короткий ID для удобства
-    user_data["chats"][chat_id] = {
-        "title": "Новый диалог",
-        "messages": []
-    }
+    chat_id = str(uuid.uuid4())[:6]
+    user_data["chats"][chat_id] = {"title": "Новый диалог", "messages": []}
     user_data["active_chat"] = chat_id
     save_data(data)
     return chat_id
@@ -82,23 +96,20 @@ def add_message_to_active_chat(user_id, role, content):
     """Добавляет сообщение в активный чат пользователя."""
     data = load_data()
     user_data = get_user_data(data, user_id)
-    
     active_chat = user_data.get("active_chat")
+    
     if not active_chat or active_chat not in user_data["chats"]:
-        # Если чата нет, создаем его
         chat_id = str(uuid.uuid4())[:6]
         user_data["chats"][chat_id] = {"title": "Новый диалог", "messages": []}
         user_data["active_chat"] = chat_id
         active_chat = chat_id
-    
+        
     chat = user_data["chats"][active_chat]
     chat["messages"].append({"role": role, "content": content})
     
-    # Обрезаем историю
     if len(chat["messages"]) > MAX_HISTORY_MESSAGES:
         chat["messages"] = chat["messages"][-MAX_HISTORY_MESSAGES:]
         
-    # Если это первое сообщение пользователя, делаем его названием чата
     if role == "user" and chat["title"] == "Новый диалог":
         chat["title"] = content[:30] + ("..." if len(content) > 30 else "")
         
@@ -107,12 +118,8 @@ def add_message_to_active_chat(user_id, role, content):
 def extract_number_from_text(text):
     """Пытается найти число в тексте (цифрой или прописью)."""
     text = text.lower()
-    
-    # Заменяем слова на цифры
     for word, num in WORD_TO_NUM.items():
         text = re.sub(r'\b' + word + r'\b', str(num), text)
-        
-    # Ищем первую попавшуюся цифру
     match = re.search(r'\b(\d+)\b', text)
     if match:
         return int(match.group(1))
@@ -127,10 +134,18 @@ async def main(request: Request):
     
     user_text = body.get("request", {}).get("original_utterance", "").strip()
     payload = body.get("request", {}).get("payload")
+    text_lower = user_text.lower()
+
+    # --- ПРИВЕТСТВИЕ ПРИ ЗАПУСКЕ ---
+    if not user_text or text_lower in ["запусти", "старт", "запусти навык"]:
+        greeting = random.choice(GREETINGS)
+        return {
+            "version": body["version"],
+            "session": body["session"],
+            "response": {"text": greeting, "end_session": False}
+        }
 
     # --- БЛОК УПРАВЛЕНИЯ ЧАТАМИ ---
-    
-    text_lower = user_text.lower()
     
     # 1. Создание нового чата
     if text_lower in ["новый чат", "новый диалог", "начнем сначала", "очисти память"]:
@@ -172,7 +187,7 @@ async def main(request: Request):
             }
         }
 
-    # 3. Удаление чата ("Удали чат 2", "Удали второй диалог")
+    # 3. Удаление чата
     if "удали" in text_lower and ("чат" in text_lower or "диалог" in text_lower):
         chat_num = extract_number_from_text(text_lower)
         
@@ -186,13 +201,10 @@ async def main(request: Request):
                 chat_id, chat_info = chats[chat_index]
                 title = chat_info["title"]
                 
-                # Удаляем чат
                 del user_data["chats"][chat_id]
                 
-                # Если удалили активный чат, нужно сбросить или выбрать другой
                 if user_data.get("active_chat") == chat_id:
                     if user_data["chats"]:
-                        # Делаем активным первый попавшийся чат
                         user_data["active_chat"] = list(user_data["chats"].keys())[0]
                     else:
                         user_data["active_chat"] = None
@@ -228,8 +240,6 @@ async def main(request: Request):
 
     # 5. Переключение голосом ("Включи второй чат")
     if "чат" in text_lower or "диалог" in text_lower:
-        # Защита от ложного срабатывания, если человек просто болтает про чаты, 
-        # но команда на переключение подразумевает наличие цифры.
         chat_num = extract_number_from_text(text_lower)
         
         if chat_num is not None:
@@ -256,7 +266,7 @@ async def main(request: Request):
 
     # --- ОБЫЧНЫЙ ДИАЛОГ ---
 
-    # СЦЕНАРИЙ 1: Пользователь жмет кнопку "Продолжить"
+    # Ожидание ответа от нейросети (кнопка "Продолжить")
     if text_lower in ["продолжить", "да", "слушаю", "давай"] or payload == "get_answer":
         if session_id in response_cache:
             final_answer = response_cache.pop(session_id)
@@ -277,14 +287,7 @@ async def main(request: Request):
                 }
             }
 
-    if not user_text:
-        return {
-            "version": body["version"],
-            "session": body["session"],
-            "response": {"text": "Я вас слушаю.", "end_session": False}
-        }
-
-    # СЦЕНАРИЙ 2: Новый запрос в текущий активный чат
+    # Новый запрос в текущий активный чат
     add_message_to_active_chat(user_id, "user", user_text)
     
     task = asyncio.create_task(fetch_deepseek_answer(session_id, user_id))
