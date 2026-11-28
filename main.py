@@ -4,10 +4,7 @@ import random
 import asyncio
 import httpx
 import re
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks
 from supabase import create_client
 
 app = FastAPI()
@@ -25,12 +22,9 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# --- НАСТРОЙКИ ПОЧТЫ ---
-SMTP_SERVER = "smtp.yandex.ru"
-SMTP_PORT = 465
-SMTP_USER = os.getenv("SMTP_USER")
-SMTP_PASSWORD = os.getenv("SMTP_PASSWORD")
-TO_EMAIL = os.getenv("TO_EMAIL")
+# --- НАСТРОЙКИ ПОЧТЫ (Resend API) ---
+RESEND_API_KEY = os.getenv("RESEND_API_KEY")
+TO_EMAIL = os.getenv("TO_EMAIL") # Куда присылать (можно тот же email)
 
 # Глобальные переменные
 response_cache = {}
@@ -50,22 +44,16 @@ WAIT_PHRASES = [
 GREETINGS = [
     "О, привет! Нейроны разогреты, память подключена. Управлять мной просто: скажи 'Новый чат' для свежих идей, 'Мои чаты' — чтобы полистать архив, а 'Удали чат и номер' — для генеральной уборки. С чего начнем?",
     "Здрасьте! Я на связи. Умею болтать, запоминать и даже отправлять всё на почту. Скажи 'Новый чат', если хочешь начать с чистого листа. 'Мои чаты' — если хочешь вспомнить наши тайны. С чего начнем?",
-    "Приветствую! Мои терабайты к вашим услугам. Чтобы я не запуталась в наших разговорах, используй команды: 'Новый чат', 'Мои чаты' или 'Удали чат'. А если захочешь сохранить наш список дел — просто скажи 'Отправь на почту'. Погнали?",
-    "Салют! Рада тебя слышать. Краткий инструктаж: 'Новый чат' — начать все сначала, 'Мои чаты' — вызвать список старых. А если наговоришь что-то важное — скажи 'Отправь на почту', я перешлю. Погнали общаться?",
-    "Йо! Система на связи. Запоминаю всё, что скажешь. Хочешь новую тему — скажи 'Новый чат'. Хочешь вернуть прошлую — 'Мои чаты'. С чего начинаем?"
+    "Приветствую! Мои терабайты к вашим услугам. Чтобы я не запуталась, используй 'Новый чат', 'Мои чаты' или 'Удали чат'. А если наговоришь важное — скажи 'Отправь на почту'. Погнали?",
+    "Салют! Краткий инструктаж: 'Новый чат' — начать сначала, 'Мои чаты' — список старых. Если наговоришь важное — скажи 'Отправь на почту'. Погнали общаться?",
+    "Йо! Система на связи. Запоминаю всё. Хочешь новую тему — 'Новый чат'. Хочешь вернуть прошлую — 'Мои чаты'. С чего начинаем?"
 ]
 
 WORD_TO_NUM = {
-    "один": 1, "первый": 1, "одному": 1, "первого": 1,
-    "два": 2, "второй": 2, "двум": 2, "второго": 2,
-    "три": 3, "третий": 3, "трем": 3, "третьего": 3,
-    "четыре": 4, "четвертый": 4, "четырем": 4, "четвертого": 4,
-    "пять": 5, "пятый": 5, "пяти": 5, "пятого": 5,
-    "шесть": 6, "шестой": 6, "шести": 6, "шестого": 6,
-    "семь": 7, "седьмой": 7, "семи": 7, "седьмого": 7,
-    "восемь": 8, "восьмой": 8, "восьми": 8, "восьмого": 8,
-    "девять": 9, "девятый": 9, "девяти": 9, "девятого": 9,
-    "десять": 10, "десятый": 10, "десяти": 10, "десятого": 10
+    "один": 1, "первый": 1, "два": 2, "второй": 2, "три": 3, "третий": 3,
+    "четыре": 4, "четвертый": 4, "пять": 5, "пятый": 5, "шесть": 6, "шестой": 6,
+    "семь": 7, "седьмой": 7, "восемь": 8, "восьмой": 8, "девять": 9, "девятый": 9,
+    "десять": 10, "десятый": 10
 }
 
 # --- ФУНКЦИИ SUPABASE ---
@@ -130,23 +118,35 @@ def extract_number_from_text(text):
         return int(match.group(1))
     return None
 
-# --- ФУНКЦИЯ ОТПРАВКИ ПОЧТЫ ---
-def send_email_sync(subject, body):
-    """Синхронная функция для отправки письма (запускается в отдельном потоке)."""
-    msg = MIMEMultipart()
-    msg['From'] = SMTP_USER
-    msg['To'] = TO_EMAIL
-    msg['Subject'] = subject
-    msg.attach(MIMEText(body, 'plain', 'utf-8'))
-
-    with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
-        server.login(SMTP_USER, SMTP_PASSWORD)
-        server.send_message(msg)
+# --- ФУНКЦИЯ ОТПРАВКИ ПОЧТЫ (HTTP API) ---
+async def send_email_via_api(subject, body):
+    """Отправляет письмо через Resend API (работает без блокировок Render)."""
+    if not RESEND_API_KEY or not TO_EMAIL:
+        print("Ошибка: RESEND_API_KEY или TO_EMAIL не заданы.")
+        return
+        
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
+                json={
+                    "from": "onboarding@resend.dev", # Дефолтный адрес отправителя Resend
+                    "to": TO_EMAIL,
+                    "subject": subject,
+                    "text": body
+                },
+                timeout=15.0
+            )
+            if response.status_code != 200:
+                print(f"Ошибка Resend API: {response.text}")
+        except Exception as e:
+            print(f"Ошибка сети при отправке письма: {e}")
 
 # -----------------------------------
 
 @app.post("/")
-async def main(request: Request):
+async def main(request: Request, background_tasks: BackgroundTasks):
     body = await request.json()
     session_id = body["session"]["session_id"]
     user_id = body["session"]["user_id"]
@@ -172,25 +172,18 @@ async def main(request: Request):
         if active_chat_id and active_chat_id in user_data["chats"]:
             chat = user_data["chats"][active_chat_id]
             
-            # Формируем текст письма
             email_text = f"Выгрузка из диалога: {chat['title']}\n\n"
             for msg in chat["messages"]:
                 role = "Вы" if msg["role"] == "user" else "ИИ"
                 email_text += f"[{role}]: {msg['content']}\n\n"
             
-            try:
-                # Отправляем в отдельном потоке, чтобы не вешать сервер
-                await asyncio.to_thread(send_email_sync, f"Алиса: {chat['title']}", email_text)
-                return {
-                    "version": body["version"], "session": body["session"],
-                    "response": {"text": "Готово! Я отправила весь текст этого диалога вам на почту.", "end_session": False}
-                }
-            except Exception as e:
-                print(f"Ошибка отправки почты: {e}")
-                return {
-                    "version": body["version"], "session": body["session"],
-                    "response": {"text": "Не удалось отправить письмо. Проверьте настройки почты на сервере.", "end_session": False}
-                }
+            # ДОБАВЛЯЕМ ЗАДАЧУ В ФОН: сервер ответит Алисе сразу, а письмо уйдет параллельно
+            background_tasks.add_task(send_email_via_api, f"Алиса: {chat['title']}", email_text)
+            
+            return {
+                "version": body["version"], "session": body["session"],
+                "response": {"text": "Принято! Отправляю этот диалог на вашу почту в фоне.", "end_session": False}
+            }
         else:
             return {
                 "version": body["version"], "session": body["session"],
@@ -299,9 +292,8 @@ async def fetch_deepseek_answer(session_id: str, user_id: str):
     active_chat_id = user_data.get("active_chat")
     history = user_data["chats"][active_chat_id]["messages"] if active_chat_id in user_data["chats"] else []
     
-    # Системный промпт настроен так, чтобы ИИ понимал, что если его просят составить список, он должен выдать его красиво.
     messages = [
-        {"role": "system", "content": "Ты полезный голосовой ассистент. Отвечай четко и развернуто (в пределах 3-5 предложений). Если пользователь просит составить список или чек-лист, форматируй его с цифрами или маркерами. Учитывай контекст диалога."}
+        {"role": "system", "content": "Ты полезный голосовой ассистент. Отвечай четко и развернуто (3-5 предложений). Если тебя просят составить список, форматируй его с цифрами. Учитывай контекст."}
     ] + history
 
     async with httpx.AsyncClient() as client:
@@ -314,4 +306,4 @@ async def fetch_deepseek_answer(session_id: str, user_id: str):
             response_cache[session_id] = answer if answer.strip() else "Не смогла сформулировать ответ."
         except Exception as e:
             print(f"Ошибка DeepSeek: {e}")
-            response_cache[session_id] = "Извините, произошла ебучая ошибка."
+            response_cache[session_id] = "Извините, произошла ошибка."
